@@ -103,3 +103,29 @@ Once these are clean, the next steps are:
 2. make the next heavy queries incremental (46, 65, 66, 63).
 
 Would you like this guide as a PDF as well?
+
+
+
+
+## Is it Dynamic ?
+
+
+Yes. After the one-time setup, nothing in this part needs a person each week. There are a few limits to know about.
+
+**What adjusts by itself each week**
+- **The SQL dates.** The job's SQL step rolls last week's 80 T-SQL files forward with `generate_week.py`, so the dates inside them move on a week automatically.
+- **File 26's dates.** The Spark version reads the week from the file itself (its `DECLARE @WS` line) and works out year to date, last year, month to date and the comparison windows from it. That includes the change to 2027, which I tested.
+- **The history.** Each run recomputes the last 6 weeks, saves the result as a new version, and keeps the previous version as a backup.
+- **A missed week.** If a week is skipped, the next run notices the gap and recomputes from the last day it has. I tested this as well.
+- **A safety net.** If the Spark version of file 26 fails, the runner runs the original T-SQL file on Synapse instead, so the week still gets its data.
+
+**What isn't automatic, or needs a decision**
+1. **`12_sql_on_databricks` is a one-time check for W48.** It isn't part of the weekly run. The weekly job uses `10_sql_suite`.
+2. **If someone changes the rules inside T-SQL file 26,** the Spark version doesn't know. It's a separate copy of those rules. Whoever changes the T-SQL must change `crna_q26.py` the same way, then run one full rebuild. This is the main thing to agree in the team.
+3. **Corrections older than 6 weeks aren't picked up.** A full rebuild once a month, or at least at the start of each year, puts that right. It's one setting, `mode=full`.
+4. **Only file 26 is incremental so far.** The other 79 files still run in full on Synapse each week. 46, 65, 66 and 63 are next.
+5. **One-time setup:** the secret scope and key names for the Synapse login go into the job's parameters once.
+
+**Still manual in the weekly run as a whole** (unchanged from before): Finance's revenue workbook, and the numbers typed into the deck code (tiles, top-10, winback dates) until they move into a settings file.
+
+So, once cells 1–4 of the test notebook are clean and the job is set to `sql_mode=databricks`, the weekly SQL needs no one apart from those two manual inputs.
