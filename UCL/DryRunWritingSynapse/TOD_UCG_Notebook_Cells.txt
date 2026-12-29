@@ -1,0 +1,353 @@
+TOD UCG NOTEBOOK CELLS
+Paste each block between the lines into its own Databricks cell, including the first line.
+Dry run: Cells 1 to 9. Production: Cells 1, 5, 6, 7, 8, 9, 10. See the PDF guide.
+
+==============================================================================
+CELL 1. Settings
+==============================================================================
+%python
+import hmac, hashlib, json, math, secrets, time
+from pyspark.sql import functions as F, types as T, Window
+
+dbutils.widgets.dropdown("mode", "dry_run", ["dry_run", "production"])
+dbutils.widgets.text("secret_scope", "tod-ucg-kv")
+dbutils.widgets.text("synapse_schema", "ucg")
+dbutils.widgets.text("experiment_id", "TOD-D2C-UCG-20261215")
+MODE, SCOPE, SYN, EXP = [dbutils.widgets.get(n) for n in
+                         ("mode", "secret_scope", "synapse_schema", "experiment_id")]
+assert SCOPE and SYN and EXP, "Fill in every box at the top of the notebook"
+
+spark.conf.set("spark.sql.session.timeZone", "UTC")
+CUTOFF = "2026-12-15 21:00:00"   # 16 Dec 2026 00:00 Qatar
+VIEW = "Final_Dataset_Create_UniversalControlGroup"
+SNAP, SNAP_INFO = "ucg_snapshot_20261215", "ucg_snapshot_info"
+OUTPUTS = ["ucg_assignment_ledger", "ucg_platform_flags", "ucg_operational_roster",
+           "ucg_balance_tod", "ucg_balance_operational"]
+TOD_KEY, MAR_KEY = "tod-ucg-hmac-key", "mar-ucg-hmac-key"
+
+def syn(x):
+    return (x.option("url", jdbcUrl + ";useBulkCopyForBatchInsert=true")
+             .option("user", jdbcUsername).option("password", jdbcPassword))
+
+def syn_query(q):
+    return syn(spark.read.format("jdbc")).option("query", q).load()
+
+def syn_read(table):
+    return syn(spark.read.format("jdbc")).option("dbtable", f"{SYN}.{table}").load()
+
+def syn_exists(table):
+    return syn_query("select count(*) as n from INFORMATION_SCHEMA.TABLES "
+                     f"where TABLE_SCHEMA = '{SYN}' and TABLE_NAME = '{table}'").first()[0] > 0
+
+def syn_save(df, table, types):
+    (syn(df.coalesce(8).write.format("jdbc")).option("dbtable", f"{SYN}.{table}")
+        .option("createTableColumnTypes", types).option("batchsize", 100000)
+        .mode("errorifexists").save())
+    saved, sent = syn_read(table).count(), df.count()
+    assert saved == sent, f"{table}: saved {saved:,} of {sent:,} rows"
+    print(f"{table}: {saved:,} rows saved")
+
+def syn_exec(sql):
+    p = spark._jvm.java.util.Properties()
+    p.setProperty("user", jdbcUsername)
+    p.setProperty("password", jdbcPassword)
+    conn = spark._jvm.com.microsoft.sqlserver.jdbc.SQLServerDriver().connect(jdbcUrl, p)
+    try:
+        conn.createStatement().execute(sql)
+    finally:
+        conn.close()
+
+for name in (TOD_KEY, MAR_KEY):
+    assert len(bytes.fromhex(dbutils.secrets.get(SCOPE, name))) == 32, f"{name}: wrong length"
+print(MODE, "|", SCOPE, "|", SYN, "| keys OK")
+
+==============================================================================
+CELL 2. Create the schema
+==============================================================================
+%python
+syn_exec("IF SCHEMA_ID('ucg') IS NULL EXEC('CREATE SCHEMA ucg')")
+display(syn_query("select name, schema_id from sys.schemas where name = 'ucg'"))
+
+==============================================================================
+CELL 3. See who can read the data
+==============================================================================
+%python
+display(syn_query("""select r.name as role_name, m.name as member_name
+from sys.database_role_members x
+join sys.database_principals r on r.principal_id = x.role_principal_id
+join sys.database_principals m on m.principal_id = x.member_principal_id
+where r.name in ('db_owner', 'db_datareader')"""))
+
+==============================================================================
+CELL 4. Test writing speed
+==============================================================================
+%python
+t = time.time()
+syn_save(spark.range(100000), "ucg_write_test", "id BIGINT")
+print(f"{time.time() - t:.0f} seconds")
+syn_exec("DROP TABLE ucg.ucg_write_test")
+
+==============================================================================
+CELL 5. Load the data
+==============================================================================
+%python
+if MODE == "production":
+    done = [t for t in OUTPUTS if syn_exists(t)]
+    assert not done, f"Already in Synapse, do not redraw: {done}"
+    if not syn_exists(SNAP):
+        src = spark.table(VIEW)
+        src = src.select([F.col(f"`{c}`").cast("string").alias(c.replace("(", "").replace(")", ""))
+                          for c in src.columns]).cache()
+        syn_save(src, SNAP, ", ".join(
+            f"`{c}` VARCHAR({64 if c == 'customer_id' else 400})" for c in src.columns))
+        syn_save(spark.createDataFrame([(src.count(),)], "snapshot_rows long"),
+                 SNAP_INFO, "snapshot_rows BIGINT")
+    assert syn_exists(SNAP_INFO), "Snapshot is incomplete. Use the recovery cell with DROP_SNAPSHOT = True"
+    data = syn_read(SNAP).withColumnRenamed("Primary_Payment_FrequentlyUsed",
+                                            "Primary_Payment_(FrequentlyUsed)")
+else:
+    data = spark.table(VIEW)
+data = data.cache()
+source_n = data.count()
+if MODE == "production":
+    assert source_n == syn_read(SNAP_INFO).first()[0], "Snapshot row count has changed"
+print(f"{MODE}: {source_n:,} rows loaded")
+
+==============================================================================
+CELL 6. Validate
+==============================================================================
+%python
+need = ["customer_id", "Registered_at_utc", "TypeofSubscriber", "Dir_indir", "Offer_period",
+        "Subscription_Lifecycle_Status", "Total_Transaction_price_incl_TAX_USD", "Final_Transaction_Country",
+        "Primary_Payment_(FrequentlyUsed)", "Minutes"]
+missing = set(need) - set(data.columns)
+assert not missing, f"Missing columns: {sorted(missing)}"
+
+blank = data.filter(F.col("customer_id").isNull() | (F.trim("customer_id") == "")).count()
+assert blank == 0, f"Blank customer_id: {blank}"
+dups = data.groupBy("customer_id").count().filter("count > 1").count()
+assert dups == 0, f"Duplicate customer_id: {dups}"
+
+raw_reg = F.col("Registered_at_utc").cast("string")
+reg = F.to_timestamp(F.when(~F.lower(raw_reg).isin("null", ""), raw_reg))
+bad = data.filter(raw_reg.isNotNull() & ~F.lower(raw_reg).isin("null", "") & reg.isNull()).count()
+assert bad == 0, f"Unreadable Registered_at_utc: {bad}"
+
+after = reg >= F.to_timestamp(F.lit(CUTOFF))
+after_n = data.filter(after).count()
+no_reg_n = data.filter(reg.isNull()).count()
+eligible = data.filter(F.coalesce(~after, F.lit(True)))   # missing registration date stays in
+N = eligible.count()
+assert N > 0, "No eligible accounts"
+print(f"source={source_n:,}  registered after cutoff (excluded)={after_n:,}  "
+      f"no registration date (kept)={no_reg_n:,}  eligible={N:,}")
+
+==============================================================================
+CELL 7. Draw the groups
+==============================================================================
+%python
+def get_key(name):
+    if MODE == "dry_run":
+        return secrets.token_bytes(32)
+    key = bytes.fromhex(dbutils.secrets.get(SCOPE, name))
+    assert len(key) == 32, f"{name} must be 32 bytes, stored as 64 hex characters"
+    return key
+
+def select_exact(df, key, label, pct):
+    """Flag exactly round-half-up(pct% of rows), lowest (digest, id) first."""
+    def digest(cid):
+        msg = json.dumps([EXP, label, cid]).encode("utf-8")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+    d = df.select("customer_id").withColumn("_d", F.udf(digest, T.StringType())("customer_id")) \
+          .withColumn("_p", F.substring("_d", 1, 2))
+    counts = sorted((r["_p"], r["count"]) for r in d.groupBy("_p").count().collect())
+    k = (pct * sum(c for _, c in counts) + 50) // 100
+    before, boundary = 0, None
+    for prefix, c in counts:
+        if before + c >= k:
+            boundary = prefix
+            break
+        before += c
+    rank = F.row_number().over(Window.partitionBy("_p").orderBy("_d", "customer_id"))
+    edge = d.filter(F.col("_p") == boundary).withColumn("_r", rank) \
+            .filter(F.col("_r") <= k - before).select("customer_id")
+    picked = d.filter(F.col("_p") < boundary).select("customer_id").unionByName(edge)
+    flagged = df.join(picked.withColumn("_hit", F.lit(True)), "customer_id", "left") \
+                .withColumn("_hit", F.coalesce("_hit", F.lit(False)))
+    return flagged, k
+
+f, k1 = select_exact(eligible, get_key(TOD_KEY), "tod_ucg", 7)
+tod = f.filter("_hit").drop("_hit").withColumn("arm", F.lit("TOD_UCG"))
+rest = f.filter("NOT _hit").drop("_hit")
+g, k2 = select_exact(rest, get_key(MAR_KEY), "mar_ucg", 7)   # separate key
+ledger = tod.unionByName(g.withColumn("arm", F.when(F.col("_hit"), "MAR_UCG").otherwise("CRM")).drop("_hit")) \
+            .withColumn("experiment_id", F.lit(EXP)).cache()
+
+expected = {"TOD_UCG": k1, "MAR_UCG": k2, "CRM": N - k1 - k2}
+actual = {r["arm"]: r["count"] for r in ledger.groupBy("arm").count().collect()}
+assert actual == {a: n for a, n in expected.items() if n}, (actual, expected)
+assert ledger.select("customer_id").distinct().count() == N
+for a in expected:
+    print(f"{a:8s} {actual.get(a, 0):>12,}  {actual.get(a, 0) / N:.2%}")
+
+==============================================================================
+CELL 8. Check balance
+==============================================================================
+%python
+def txt(c):
+    s = F.col(f"`{c}`").cast("string")
+    return F.when(s.isNull() | F.lower(s).isin("null", ""), "(none)").otherwise(s)
+
+def num(c):
+    return F.coalesce(F.col(c).cast("double"), F.lit(0.0))
+
+top = [r[0] for r in ledger.groupBy(txt("Final_Transaction_Country")).count()
+       .orderBy(F.desc("count")).limit(15).collect()]
+prof = ledger.select(
+    "arm",
+    txt("TypeofSubscriber").alias("TypeofSubscriber"),
+    txt("Dir_indir").alias("Dir_indir"),
+    txt("Offer_period").alias("Offer_period"),
+    txt("Subscription_Lifecycle_Status").alias("Lifecycle_Status"),
+    F.when(txt("Final_Transaction_Country").isin(top), txt("Final_Transaction_Country"))
+     .otherwise("Other").alias("Country"),
+    txt("Primary_Payment_(FrequentlyUsed)").alias("Primary_Payment"),
+    F.coalesce(F.year(reg).cast("string"), F.lit("(none)")).alias("Registration_Year"),
+    (num("Total_Transaction_price_incl_TAX_USD") > 0).cast("string").alias("Has_Spend"),
+    (num("Minutes") > 0).cast("string").alias("Has_Minutes"),
+    num("Total_Transaction_price_incl_TAX_USD").alias("Spend_USD"),
+    num("Minutes").alias("Minutes")).cache()
+CATS = [c for c in prof.columns if c not in ("arm", "Spend_USD", "Minutes")]
+NUMS = ["Spend_USD", "Minutes"]   # missing counted as 0
+
+counts = {c: prof.groupBy("arm", c).count().collect() for c in CATS}
+stats = {r["arm"]: r for r in prof.groupBy("arm").agg(
+    F.count(F.lit(1)).alias("n"),
+    *[F.sum(c).alias(f"s_{c}") for c in NUMS],
+    *[F.sum(F.col(c) * F.col(c)).alias(f"q_{c}") for c in NUMS]).collect()}
+
+def balance(treat, hold):
+    nt = sum(stats[a]["n"] for a in treat)
+    nh = stats[hold]["n"]
+    rows = []
+    def add(var, level, mt, mh, vt, vh):
+        sd = math.sqrt((vt + vh) / 2)
+        rows.append((hold, var, level, float(mt), float(mh), float((mt - mh) / sd if sd else 0.0)))
+    for c in CATS:
+        pt, ph = {}, {}
+        for r in counts[c]:
+            if r["arm"] in treat:
+                pt[r[c]] = pt.get(r[c], 0) + r["count"] / nt
+            elif r["arm"] == hold:
+                ph[r[c]] = r["count"] / nh
+        for level in sorted(set(pt) | set(ph)):
+            a, b = pt.get(level, 0.0), ph.get(level, 0.0)
+            add(c, level, a, b, a * (1 - a), b * (1 - b))
+    for c in NUMS:
+        def mv(arms, n):
+            m = sum(stats[a][f"s_{c}"] for a in arms) / n
+            return m, max(sum(stats[a][f"q_{c}"] for a in arms) / n - m * m, 0.0)
+        (mt, vt), (mh, vh) = mv(treat, nt), mv([hold], nh)
+        add(c, "mean", mt, mh, vt, vh)
+    return spark.createDataFrame(rows, "holdout_group string, variable string, level string, "
+                                       "comparison double, holdout double, smd double")
+
+bal_tod = balance(["CRM", "MAR_UCG"], "TOD_UCG")   # confidential
+bal_ops = balance(["CRM"], "MAR_UCG")              # no TOD-UCG information
+for t in (bal_tod, bal_ops):
+    display(t.orderBy(F.abs("smd").desc()))
+
+==============================================================================
+CELL 9. Save
+==============================================================================
+%python
+if MODE == "production":
+    ids = "customer_id VARCHAR(64), arm VARCHAR(10)"
+    bal = "holdout_group VARCHAR(10), variable VARCHAR(40), level VARCHAR(400)"
+    syn_save(ledger.select("customer_id", "arm", "experiment_id"),
+             "ucg_assignment_ledger", ids + ", experiment_id VARCHAR(64)")
+    led = syn_read("ucg_assignment_ledger").cache()
+    flag = F.when(F.col("arm") == "CRM", 1).otherwise(0).alias("tod_marketing_eligible")
+    syn_save(led.select("customer_id", flag), "ucg_platform_flags", "customer_id VARCHAR(64)")
+    syn_save(led.filter("arm <> 'TOD_UCG'").select("customer_id", "arm"), "ucg_operational_roster", ids)
+    syn_save(bal_tod, "ucg_balance_tod", bal)
+    syn_save(bal_ops, "ucg_balance_operational", bal)
+    print("Done. Read membership from the Synapse ledger from now on.")
+else:
+    print("Dry run finished. Nothing saved.")
+
+==============================================================================
+CELL 10. Verify (production only)
+==============================================================================
+%python
+assert MODE == "production", "Only for the production run"
+led = syn_read("ucg_assignment_ledger").cache()
+n = led.count()
+n_arm = {r["arm"]: r["count"] for r in led.groupBy("arm").count().collect()}
+a, b = led.select("customer_id", "arm"), ledger.select("customer_id", "arm")
+roster, flags = syn_read("ucg_operational_roster"), syn_read("ucg_platform_flags")
+tod_ids = led.filter("arm = 'TOD_UCG'").select("customer_id")
+checks = {
+    "One row per customer": n == led.select("customer_id").distinct().count(),
+    "Ledger matches the draw": a.exceptAll(b).count() + b.exceptAll(a).count() == 0,
+    "No TOD_UCG in the roster": roster.join(tod_ids, "customer_id").count() == 0,
+    "Roster is CRM + MAR_UCG": roster.count() == n_arm["CRM"] + n_arm["MAR_UCG"],
+    "Only CRM is eligible": flags.filter("tod_marketing_eligible = 1").count() == n_arm["CRM"],
+    "Everyone has a flag": flags.count() == n,
+}
+for name, ok in checks.items():
+    print("PASS" if ok else "FAIL", "-", name)
+for arm in ("TOD_UCG", "MAR_UCG", "CRM"):
+    print(f"{arm:8s} {n_arm[arm]:>12,}  {n_arm[arm] / n:.2%}")
+assert all(checks.values()), "Stop: do not use these tables"
+
+==============================================================================
+RECOVERY CELL. RECOVERY ONLY: delete an incomplete run
+==============================================================================
+%python
+CONFIRM = "no"           # change to "yes" to delete
+DROP_SNAPSHOT = False    # True only if the snapshot itself failed to save
+
+names = OUTPUTS + ([SNAP, SNAP_INFO] if DROP_SNAPSHOT else [])
+found = [t for t in names if syn_exists(t)]
+print("Found:", found)
+if CONFIRM == "yes":
+    for t in found:
+        syn_exec(f"DROP TABLE {SYN}.{t}")
+    print("Deleted. Set CONFIRM back to no, then run Cells 5 to 10.")
+
+==============================================================================
+R CELL. Check the dataset counts
+==============================================================================
+display(sdf_sql(sc, "
+select count(*) as total,
+       sum(case when Payment_method is null then 1 else 0 end) as no_payment_method,
+       sum(case when lower(Payment_method) like '%sandbox%' then 1 else 0 end) as sandbox_left
+from Final_Dataset_Create_UniversalControlGroup"))
+
+==============================================================================
+R CELL. Fix B check: missing subscribers
+==============================================================================
+display(sdf_sql(sc, "
+select count(distinct s.Customer_External_ID) as missing_subscribers
+from DIM_SubscribersInfo_SD s
+left anti join Final_Dataset_Create_UniversalControlGroup f
+  on s.Customer_External_ID = f.customer_id
+where s.non_commercial <> 1 and s.daily_weekly_flag <> 1 and s.promo <> 1
+  and s.D2C_B2B = 'D2C' and s.Dir_indir = 'Direct'
+  and s.Subscription_start_date <= '2026-12-15' and s.Expiry_date >= '2025-06-01'
+  and trim(s.Customer_External_ID) <> '' and lower(s.Customer_External_ID) <> 'null'"))
+
+==============================================================================
+R REPLACEMENT LINES. Fix C, spend dates (only if approved)
+==============================================================================
+WHERE (Dir_indir = 'Direct' OR D2C_B2B = 'D2C')
+  AND Transaction_Date >= '2025-06-01'
+  AND Transaction_Date <= '2026-12-15'
+
+==============================================================================
+R REPLACEMENT LINES. Fix D, tied subscriptions (only if approved)
+==============================================================================
+dplyr::mutate(., TotalCNT = dplyr::n(), MaxCancelled = max(Cancelled, na.rm = TRUE)) %>% ungroup() %>%
+dplyr::mutate(., FilterConsidered = dplyr::if_else(
+  (TotalCNT >= 2 & Cancelled == 0 & MaxCancelled == 1), 0, 1)) %>%
